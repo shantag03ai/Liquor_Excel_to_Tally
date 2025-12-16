@@ -123,53 +123,85 @@ def main():
         - Financial year matches the voucher dates
         """)
     
-    file = st.file_uploader("Upload Excel (.xls / .xlsx)", type=["xls", "xlsx"])
+    # Multiple file upload option
+    files = st.file_uploader(
+        "Upload Excel Files (.xls / .xlsx)", 
+        type=["xls", "xlsx"],
+        accept_multiple_files=True,
+        help="You can select multiple Excel files at once. They will be combined into a single XML."
+    )
     
-    if file:
+    if not files:
+        st.info("👆 Please upload one or more Excel files to continue")
+        st.stop()
+    
+    if files:
         try:
-            df = pd.read_excel(file, skiprows=3)
+            # Display uploaded files info
+            st.success(f"✅ {len(files)} file(s) uploaded successfully!")
             
-            # Show original data for debugging
-            with st.expander("🔍 Debug: View Original Excel Data"):
-                st.dataframe(df.head(10))
+            with st.expander("📁 View Uploaded Files"):
+                for idx, file in enumerate(files, 1):
+                    st.write(f"{idx}. {file.name}")
             
-            df = df.iloc[:, [5, 6, 7, 8, 9]]
-            df.columns = ["InvoiceNo", "Date", "Manufacturing Cost", "VAT Amount", "TCS"]
+            # Process all files and combine data
+            all_dataframes = []
             
-            # Handle merged cells
-            df["InvoiceNo"] = df["InvoiceNo"].ffill()
-            df["Date"] = df["Date"].ffill()
+            for file in files:
+                df = pd.read_excel(file, skiprows=3)
+                
+                # Show original data for debugging
+                with st.expander(f"🔍 Debug: View Data from {file.name}"):
+                    st.dataframe(df.head(10))
+                
+                df = df.iloc[:, [5, 6, 7, 8, 9]]
+                df.columns = ["InvoiceNo", "Date", "Manufacturing Cost", "VAT Amount", "TCS"]
+                
+                # Handle merged cells
+                df["InvoiceNo"] = df["InvoiceNo"].ffill()
+                df["Date"] = df["Date"].ffill()
+                
+                # Convert date format to YYYYMMDD
+                df["Date"] = pd.to_datetime(df["Date"], format="%d/%m/%Y", errors='coerce')
+                
+                # Remove rows with invalid dates
+                df = df[df["Date"].notna()]
+                
+                df["Date"] = df["Date"].dt.strftime("%Y%m%d")
+                
+                # Fill NaN with 0 for numeric columns
+                df["Manufacturing Cost"] = pd.to_numeric(df["Manufacturing Cost"], errors='coerce').fillna(0)
+                df["VAT Amount"] = pd.to_numeric(df["VAT Amount"], errors='coerce').fillna(0)
+                df["TCS"] = pd.to_numeric(df["TCS"], errors='coerce').fillna(0)
+                
+                # Remove rows where all amounts are zero
+                df = df[(df["Manufacturing Cost"] != 0) | (df["VAT Amount"] != 0) | (df["TCS"] != 0)]
+                
+                # Add source file name for tracking
+                df["SourceFile"] = file.name
+                
+                all_dataframes.append(df)
             
-            # Convert date format to YYYYMMDD
-            df["Date"] = pd.to_datetime(df["Date"], format="%d/%m/%Y", errors='coerce')
+            # Combine all dataframes
+            combined_df = pd.concat(all_dataframes, ignore_index=True)
             
-            # Remove rows with invalid dates
-            df = df[df["Date"].notna()]
-            
-            df["Date"] = df["Date"].dt.strftime("%Y%m%d")
-            
-            # Fill NaN with 0 for numeric columns
-            df["Manufacturing Cost"] = pd.to_numeric(df["Manufacturing Cost"], errors='coerce').fillna(0)
-            df["VAT Amount"] = pd.to_numeric(df["VAT Amount"], errors='coerce').fillna(0)
-            df["TCS"] = pd.to_numeric(df["TCS"], errors='coerce').fillna(0)
-            
-            # Remove rows where all amounts are zero
-            df = df[(df["Manufacturing Cost"] != 0) | (df["VAT Amount"] != 0) | (df["TCS"] != 0)]
+            st.info(f"📊 Combined data from {len(files)} file(s) - Total rows: {len(combined_df)}")
             
             # Group by invoice
-            grouped = df.groupby("InvoiceNo", as_index=False).agg({
+            grouped = combined_df.groupby("InvoiceNo", as_index=False).agg({
                 "Date": "first",
                 "Manufacturing Cost": "sum",
                 "VAT Amount": "sum",
-                "TCS": "sum"
+                "TCS": "sum",
+                "SourceFile": "first"  # Keep track of source file
             })
             
             if len(grouped) == 0:
-                st.error("❌ No valid data found in Excel file!")
+                st.error("❌ No valid data found in Excel files!")
                 st.stop()
             
             # Display preview
-            st.subheader("📊 Preview of Grouped Data")
+            st.subheader("📊 Preview of Combined & Grouped Data")
             preview_df = grouped.copy()
             preview_df["Total"] = preview_df["Manufacturing Cost"] + preview_df["VAT Amount"] + preview_df["TCS"]
             preview_df["Total"] = preview_df["Total"].round(2)
@@ -179,18 +211,24 @@ def main():
             
             # Show converted dates
             preview_df["Date (Tally Format)"] = preview_df["Date"]
-            st.dataframe(preview_df, use_container_width=True)
             
-            col1, col2, col3 = st.columns(3)
+            # Reorder columns to show source file
+            cols = ["InvoiceNo", "Date (Tally Format)", "Manufacturing Cost", "VAT Amount", "TCS", "Total", "SourceFile"]
+            st.dataframe(preview_df[cols], use_container_width=True)
+            
+            col1, col2, col3, col4 = st.columns(4)
             with col1:
-                st.metric("Total Vouchers", len(grouped))
+                st.metric("Files Processed", len(files))
             with col2:
-                st.metric("Total Amount", f"₹{preview_df['Total'].sum():,.2f}")
+                st.metric("Total Vouchers", len(grouped))
             with col3:
+                st.metric("Total Amount", f"₹{preview_df['Total'].sum():,.2f}")
+            with col4:
                 st.metric("Party", "FLA Services")
             
-            # Generate XML
-            xml = generate_tally_xml(grouped)
+            # Generate XML (exclude SourceFile column)
+            xml_df = grouped.drop(columns=["SourceFile"])
+            xml = generate_tally_xml(xml_df)
             
             # Show XML preview
             with st.expander("👁️ Preview Generated XML (First 2000 characters)"):
